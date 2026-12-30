@@ -37,6 +37,22 @@ const send = (response, status, body) => {
   response.end(JSON.stringify(body));
 };
 
+/**
+ * Execute a DB check-and-write sequence inside an immediate write transaction
+ * so concurrent booking requests cannot both pass overlap checks.
+ */
+const runInTransaction = (fn) => {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const result = fn();
+    db.exec('COMMIT');
+    return result;
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+};
+
 const sendStatic = (response, filePath, headOnly) => {
   const ext = extname(filePath).toLowerCase();
   const contentType = MIME_TYPES[ext] || 'application/octet-stream';
@@ -137,12 +153,15 @@ createServer(async (request, response) => {
     );
 
     if (!repeatWeekly) {
-      const clash = clashStmt.get(roomId, date, endTime, startTime);
-      if (clash) return send(response, 409, {error: 'Phòng đã có người đặt trong giờ này'});
-      db.prepare("INSERT INTO bookings (room_id, owner, title, date, start_time, end_time, status) VALUES (?, ?, ?, ?, ?, ?, 'booked')").run(
-        roomId, owner, title, date, startTime, endTime,
-      );
-      return send(response, 201, {ok: true});
+      const outcome = runInTransaction(() => {
+        const clash = clashStmt.get(room.id, date, endTime, startTime);
+        if (clash) return {status: 409, body: {error: 'Phòng đã có người đặt trong giờ này'}};
+        db.prepare("INSERT INTO bookings (room_id, owner, title, date, start_time, end_time, status) VALUES (?, ?, ?, ?, ?, ?, 'booked')").run(
+          room.id, owner, title, date, startTime, endTime,
+        );
+        return {status: 201, body: {ok: true}};
+      });
+      return send(response, outcome.status, outcome.body);
     }
 
     if (!Number.isInteger(weeks) || weeks < 2 || weeks > 12) {
@@ -150,50 +169,53 @@ createServer(async (request, response) => {
     }
 
     const candidateDates = generateWeeklyDates(date, weeks);
-    const conflictDates = [];
-    const availableDates = [];
-    for (const candidateDate of candidateDates) {
-      if (clashStmt.get(roomId, date, endTime, startTime)) {
-        conflictDates.push(candidateDate);
-      } else {
-        availableDates.push(candidateDate);
+    const outcome = runInTransaction(() => {
+      const conflictDates = [];
+      const availableDates = [];
+      for (const candidateDate of candidateDates) {
+        if (clashStmt.get(room.id, candidateDate, endTime, startTime)) {
+          conflictDates.push(candidateDate);
+        } else {
+          availableDates.push(candidateDate);
+        }
       }
-    }
 
-    if (availableDates.length === 0) {
-      return send(response, 409, {error: 'Tất cả các tuần được chọn đều đã có lịch đặt'});
-    }
+      if (availableDates.length === 0) {
+        return {status: 409, body: {error: 'Tất cả các tuần được chọn đều đã có lịch đặt'}};
+      }
 
-    if (conflictDates.length > 0 && !skipConflicts) {
-      return send(response, 409, {
-        error: 'Một số tuần đã có lịch đặt',
-        partialConflict: true,
-        conflictDates,
-        availableDates,
-      });
-    }
+      if (conflictDates.length > 0 && !skipConflicts) {
+        return {
+          status: 409,
+          body: {
+            error: 'Một số tuần đã có lịch đặt',
+            partialConflict: true,
+            conflictDates,
+            availableDates,
+          },
+        };
+      }
 
-    const seriesId = randomUUID();
-    const insertStmt = db.prepare(
-      "INSERT INTO bookings (room_id, owner, title, date, start_time, end_time, status, series_id) VALUES (?, ?, ?, ?, ?, ?, 'booked', ?)",
-    );
-    db.exec('BEGIN');
-    try {
+      const seriesId = randomUUID();
+      const insertStmt = db.prepare(
+        "INSERT INTO bookings (room_id, owner, title, date, start_time, end_time, status, series_id) VALUES (?, ?, ?, ?, ?, ?, 'booked', ?)",
+      );
       for (const availableDate of availableDates) {
-        insertStmt.run(roomId, owner, title, availableDate, startTime, endTime, seriesId);
+        insertStmt.run(room.id, owner, title, availableDate, startTime, endTime, seriesId);
       }
-      db.exec('COMMIT');
-    } catch (error) {
-      db.exec('ROLLBACK');
-      throw error;
-    }
 
-    return send(response, 201, {
-      ok: true,
-      createdCount: availableDates.length,
-      seriesId,
-      dates: availableDates,
+      return {
+        status: 201,
+        body: {
+          ok: true,
+          createdCount: availableDates.length,
+          seriesId,
+          dates: availableDates,
+        },
+      };
     });
+
+    return send(response, outcome.status, outcome.body);
   }
 
   const cancelMatch = url.pathname.match(/^\/api\/bookings\/(\d+)\/cancel$/);
@@ -263,28 +285,31 @@ createServer(async (request, response) => {
       return send(response, 400, {error: 'Giờ kết thúc phải sau giờ bắt đầu'});
     }
 
-    const existing = db
-      .prepare('SELECT id, room_id AS roomId, status, date, start_time AS startTime, end_time AS endTime FROM bookings WHERE id = ?')
-      .get(bookingId);
-    if (!existing) return send(response, 404, {error: 'Không tìm thấy lịch đặt'});
+    const outcome = runInTransaction(() => {
+      const existing = db
+        .prepare('SELECT id, room_id AS roomId, status, date, start_time AS startTime, end_time AS endTime FROM bookings WHERE id = ?')
+        .get(bookingId);
+      if (!existing) return {status: 404, body: {error: 'Không tìm thấy lịch đặt'}};
 
-    if (existing.status !== 'booked') {
-      return send(response, 409, {error: 'Chỉ đổi được lịch đang ở trạng thái đã đặt'});
-    }
+      if (existing.status !== 'booked') {
+        return {status: 409, body: {error: 'Chỉ đổi được lịch đang ở trạng thái đã đặt'}};
+      }
 
-    if (!isBookingNotStarted(existing, getCurrentLocalDateTime())) {
-      return send(response, 409, {error: 'Không thể đổi giờ lịch đã bắt đầu hoặc đã qua'});
-    }
+      if (!isBookingNotStarted(existing, getCurrentLocalDateTime())) {
+        return {status: 409, body: {error: 'Không thể đổi giờ lịch đã bắt đầu hoặc đã qua'}};
+      }
 
-    const clash = db
-      .prepare(
-        "SELECT id FROM bookings WHERE room_id = ? AND date = ? AND status = 'booked' AND id != ? AND start_time < ? AND end_time > ?",
-      )
-      .get(existing.roomId, existing.date, bookingId, endTime, startTime);
-    if (clash) return send(response, 409, {error: 'Phòng đã có người đặt trong giờ này'});
+      const clash = db
+        .prepare(
+          "SELECT id FROM bookings WHERE room_id = ? AND date = ? AND status = 'booked' AND id != ? AND start_time < ? AND end_time > ?",
+        )
+        .get(existing.roomId, existing.date, bookingId, endTime, startTime);
+      if (clash) return {status: 409, body: {error: 'Phòng đã có người đặt trong giờ này'}};
 
-    db.prepare('UPDATE bookings SET start_time = ?, end_time = ? WHERE id = ?').run(startTime, endTime, bookingId);
-    return send(response, 200, {ok: true, id: bookingId, startTime, endTime});
+      db.prepare('UPDATE bookings SET start_time = ?, end_time = ? WHERE id = ?').run(startTime, endTime, bookingId);
+      return {status: 200, body: {ok: true, id: bookingId, startTime, endTime}};
+    });
+    return send(response, outcome.status, outcome.body);
   }
   if (url.pathname.startsWith('/api/')) {
     return send(response, 404, {error: 'Không tìm thấy'});
